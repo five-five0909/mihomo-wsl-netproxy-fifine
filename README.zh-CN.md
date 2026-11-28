@@ -1,0 +1,129 @@
+# mihomo-wsl-netproxy
+
+[English](README.md) | 简体中文
+
+让 WSL 里**不读代理环境变量**的程序（`ssh`、很多 CLI、Docker 容器等）也走 Windows 上的代理，**不需要打开 Windows 的 TUN 模式**。
+
+做法：在 WSL 里运行 [mihomo](https://github.com/MetaCubeX/mihomo) 的 TUN，接管出网流量，转给上游代理（Clash Verge、mihomo、v2rayN 等的 SOCKS5 或 HTTP 端口）。
+
+```
+读 http_proxy/https_proxy 的程序 ───────────────────────────► 上游代理 (Windows)
+其他程序 ──► 路由表 ──► wnp0 (WSL 内的 mihomo TUN) ──► rules.list ──┬─ PROXY  ► 上游代理
+                                                                    ├─ DIRECT ► 本地网络
+                                                                    └─ REJECT ► 拦截
+本机 / 局域网 / 内网网段 ─────────────────────────────────────► 不进 TUN
+```
+
+环境变量优先：已经配置了代理变量的程序照旧直接连上游，本项目只处理剩下的流量。
+
+## 要求
+
+- WSL2，已启用 systemd（`/etc/wsl.conf` 里 `[boot] systemd=true`）
+- x86_64 或 arm64
+- `ip`、`curl`、`flock`、`gzip`、`sha256sum`
+- Windows 上有一个正在运行的代理
+
+## 安装
+
+```bash
+git clone https://github.com/five-five0909/mihomo-wsl-netproxy-fifine.git
+cd mihomo-wsl-netproxy-fifine
+sudo ./install.sh                          # 默认上游端口 7897
+sudo ./install.sh --upstream auto:7890     # 指定端口
+```
+
+安装脚本会：
+
+1. 先做检查，任何一项不过就停下，不改动系统：上游是否可用、有没有“默认丢弃出站”的防火墙、有没有另一个 TUN 占用 `198.18.0.0/15`、`mihomo.service` 是否在运行。
+2. 从 MetaCubeX 官方发布页下载固定版本的 mihomo，核对 SHA-256。
+3. 启动服务并实测访问；实测失败会自动停掉并取消自启。
+
+下载 mihomo 时会使用当前 shell 的代理变量。`sudo` 默认会清掉它们，需要时用 `sudo -E ./install.sh`。
+
+## 使用
+
+| 命令 | 作用 |
+|---|---|
+| `wsl-netproxy status` | 服务、上游、DNS 状态 |
+| `wsl-netproxy doctor` | 排查常见问题 |
+| `wsl-netproxy test` | 不带代理变量访问测试网址 |
+| `sudo wsl-netproxy stop` / `start` | 临时停止或启动 |
+| `sudo wsl-netproxy disable` / `enable` | 关闭或开启开机自启（立即生效） |
+| `sudo wsl-netproxy apply` | 修改配置后应用；失败自动回滚 |
+| `wsl-netproxy logs -f` | 查看日志 |
+| `wsl-netproxy env` | 输出代理环境变量，可 `eval "$(wsl-netproxy env)"` |
+| `sudo wsl-netproxy uninstall [--purge]` | 卸载；`--purge` 同时删除配置 |
+
+## 配置
+
+`/etc/wsl-netproxy/netproxy.conf`（逐行解析，不会当脚本执行）：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `UPSTREAM_TYPE` | `socks5` | `socks5` 或 `http`（HTTP 不支持 UDP） |
+| `UPSTREAM_HOST` | `auto` | 镜像模式用 `127.0.0.1`，NAT 模式用 Windows 网关 |
+| `UPSTREAM_PORT` | `7897` | |
+| `UPSTREAM_UDP` | `true` | 上游节点是否转发 UDP |
+| `PUBLIC_DNS` | `1.1.1.1`、`8.8.8.8`（TCP） | 经上游查询 |
+| `LAN_DNS` | `auto` | 内网域名用 WSL 原本的解析器；`none` 关闭 |
+| `LAN_DOMAINS` | `+.lan +.local +.internal` | |
+| `EXCLUDE_CIDRS` | 空 | 额外不进 TUN 的网段（私有网段已默认排除） |
+| `BLOCK_IPV6` | `true` | TUN 只处理 IPv4，拦掉公网 IPv6 防止绕过 |
+| `LOG_LEVEL` | `warning` | 设为 `info` 可看到每条被接管的连接 |
+| `VERIFY_URLS` | 两个 204 地址 | 启动后实测用 |
+
+### 按请求控制
+
+`/etc/wsl-netproxy/rules.list`，从上到下匹配，没匹配到的走代理：
+
+```
+DOMAIN-SUFFIX,example.com,DIRECT
+DOMAIN-KEYWORD,telemetry,REJECT
+IP-CIDR,203.0.113.0/24,REJECT
+PROCESS-NAME,apt-get,DIRECT
+```
+
+类型：`DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-KEYWORD`、`IP-CIDR`、`DST-PORT`、`PROCESS-NAME`。动作：`PROXY`、`DIRECT`、`REJECT`。
+
+这些规则**只对进入 TUN 的流量生效**。读代理变量的程序由上游代理决定走向。想让某个程序也受规则控制，运行它时去掉代理变量：`env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY 命令`。
+
+## 改动了系统的哪些地方
+
+- 文件：`/usr/local/bin/wsl-netproxy`、`/usr/local/lib/wsl-netproxy/`、`/etc/wsl-netproxy/`、`/var/lib/wsl-netproxy/`、三个 systemd 单元。
+- 运行时：TUN 网卡 `wnp0`、路由规则（含优先级 8999 的 fwmark 规则）、`/etc/resolv.conf` 指向 `198.18.0.2`、公网 IPv6 不可达路由。停止服务后全部还原。
+- 不修改代理环境变量，不改 `/etc/wsl.conf`，不开监听端口给局域网，不启用 mihomo 控制接口。
+
+## 限制
+
+- **不是防泄漏开关。** 服务停止、崩溃或重启期间，流量会直接从本地网络出去。
+- **上游代理退出后，被接管的外网访问会失败。** `sudo wsl-netproxy stop` 恢复直连（设了代理变量的程序仍指向上游）。
+- **公网 `ping` 不通。** SOCKS/HTTP 代理不传 ICMP，请用 `curl` 判断网络。
+- **内网网段不走代理**（`10/8`、`172.16/12`、`192.168/16`、`100.64/10` 等）。
+- **已在运行的 Docker 容器**不会随服务启停更新 DNS，需要重启容器。
+- **不要同时开 Windows 的 TUN 模式**，地址段可能冲突。
+- 走 `PROXY` 的流量最终怎么出去，仍由 Windows 代理自己的规则决定。
+
+## 排错
+
+| 现象 | 检查 |
+|---|---|
+| 全部超时，但 Windows 正常 | `sudo nft list ruleset`，找 `hook output ... policy drop`。要看完整输出，这类表常排在 Docker 的表后面 |
+| 停掉某个服务后别的服务也停了 | `systemctl list-dependencies --reverse 服务名` |
+| 域名解析绕过了代理 | `cat /etc/resolv.conf` 应指向 `198.18.0.2`；`systemctl status wsl-netproxy-dns.path` |
+| 域名解析到奇怪的 `127.x` 地址 | 多半是 Windows 上的软件在改 DNS，本项目运行时公网域名经上游解析 |
+
+## 测试情况
+
+```bash
+tests/unit.sh                           # 不需要 root，不改网络
+tests/e2e-docker.sh /path/to/mihomo     # 需要 Docker 和 /dev/net/tun
+```
+
+- 自动化测试覆盖：配置生成与输入校验、DNS 接管与还原、容器内的 TUN 路由、DNS 劫持、经上游访问、`DIRECT`（无环路）、`REJECT`、`PROCESS-NAME`、安装/应用/回滚/卸载流程。
+- 安装流程测试用的是**模拟的 `systemctl`**，systemd 单元只做过 `systemd-analyze verify`。
+- 同样的设计在一台镜像模式 WSL + Clash Verge 上手工部署验证过（含发行版重启后自启）；**本安装脚本尚未在真实 WSL 上完整跑过**。
+- NAT 网络模式、arm64、`wsl --shutdown` 后的自启还没有验证。欢迎反馈。
+
+## 许可
+
+MIT。mihomo 本身是 GPL-3.0，本仓库不分发它，安装时从官方发布页下载。

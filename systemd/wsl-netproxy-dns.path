@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch resolv.conf while wsl-netproxy is running
+PartOf=wsl-netproxy.service
+After=wsl-netproxy.service
+
+[Path]
+PathChanged=/etc/resolv.conf
+Unit=wsl-netproxy-dns.service

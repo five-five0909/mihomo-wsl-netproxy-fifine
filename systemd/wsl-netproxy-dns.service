@@ -1,0 +1,9 @@
+[Unit]
+Description=Re-apply wsl-netproxy DNS after resolv.conf was rewritten
+# Every rewrite triggers this unit, including our own write. With the default
+# start rate limit the path unit fails after a few rewrites and stops watching.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/wsl-netproxy/hook.sh guard

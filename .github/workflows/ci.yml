@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the pinned mihomo
+        run: |
+          v=$(sed -n 's/^MIHOMO_VERSION=//p' bin/wsl-netproxy)
+          sum=$(sed -n 's/^MIHOMO_SHA256_amd64=//p' bin/wsl-netproxy)
+          curl -fsSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/$v/mihomo-linux-amd64-compatible-$v.gz"
+          echo "$sum  mihomo.gz" | sha256sum -c -
+          gzip -dc mihomo.gz > "$RUNNER_TEMP/mihomo" && chmod +x "$RUNNER_TEMP/mihomo"
+          rm mihomo.gz
+      - name: Test
+        run: tests/e2e-docker.sh "$RUNNER_TEMP/mihomo"

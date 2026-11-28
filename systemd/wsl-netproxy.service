@@ -1,0 +1,19 @@
+[Unit]
+Description=WSL transparent proxy (mihomo TUN to an upstream proxy)
+Documentation=https://github.com/five-five0909/mihomo-wsl-netproxy-fifine
+After=network.target network-online.target
+Wants=network-online.target wsl-netproxy-dns.path
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/lib/wsl-netproxy/hook.sh pre
+ExecStart=/usr/local/lib/wsl-netproxy/mihomo -d /var/lib/wsl-netproxy -f /etc/wsl-netproxy/config.yaml
+ExecStartPost=/usr/local/lib/wsl-netproxy/hook.sh on
+ExecStopPost=/usr/local/lib/wsl-netproxy/hook.sh off
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=1048576
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+
+[Install]
+WantedBy=multi-user.target

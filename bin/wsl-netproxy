@@ -1,0 +1,529 @@
+#!/usr/bin/env bash
+# wsl-netproxy: send WSL traffic that ignores proxy variables through an upstream proxy.
+set -euo pipefail
+
+WNP_VERSION=0.1.0
+MIHOMO_VERSION=v1.19.34
+MIHOMO_SHA256_amd64=2763f5b414527f7baf6dc57e3f82f3ab561eedf34bfd7c2f2cde1f7e592efe06
+MIHOMO_SHA256_arm64=daaf78a6240a282cdfd75bcbf98fe321f6bd52765cc29e79f344191198f0b50f
+
+self=$(readlink -f "$0")
+SRC=$(cd "$(dirname "$self")/.." && pwd)
+if [ -f "$SRC/lib/common.sh" ]; then
+  common="$SRC/lib/common.sh"            # running from a checkout
+else
+  SRC=""                                 # installed copy
+  common="${WNP_LIB:-/usr/local/lib/wsl-netproxy}/common.sh"
+fi
+# shellcheck source=lib/common.sh
+. "$common"
+
+CONF="$WNP_ETC/netproxy.conf"
+RULES="$WNP_ETC/rules.list"
+CONFIG="$WNP_ETC/config.yaml"
+MIHOMO="${WNP_MIHOMO:-$WNP_LIB/mihomo}"
+
+PRIVATE_CIDRS="10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 255.255.255.255/32"
+
+usage() {
+  cat <<EOF
+wsl-netproxy $WNP_VERSION
+
+  install [--upstream HOST:PORT] [--type socks5|http] [--mihomo-bin FILE] [--no-start] [--force]
+  uninstall [--purge]
+  start | stop | restart        run state (kept until reboot)
+  enable | disable              autostart, applied immediately
+  apply                         re-render the config after editing, roll back if it fails
+  status                        service, upstream and DNS state
+  doctor                        diagnose common problems
+  test                          fetch the verify URLs without proxy variables
+  logs [-f]                     service log
+  env                           print proxy variable exports for the upstream
+  render                        print the generated mihomo config
+  version
+EOF
+}
+
+need_root() { [ "$(id -u)" -eq 0 ] || die "run as root (sudo)"; }
+
+# ---------------------------------------------------------------- settings ---
+
+load_conf() {
+  UPSTREAM_TYPE=socks5 UPSTREAM_HOST=auto UPSTREAM_PORT=7897 UPSTREAM_UDP=true
+  PUBLIC_DNS="tcp://1.1.1.1:53 tcp://8.8.8.8:53" LAN_DNS=auto
+  LAN_DOMAINS="+.lan +.local +.internal" EXCLUDE_CIDRS="" BLOCK_IPV6=true
+  LOG_LEVEL=warning
+  VERIFY_URLS="https://www.gstatic.com/generate_204 https://cp.cloudflare.com/generate_204"
+
+  local file=$CONF line key val
+  [ -f "$file" ] || file="${SRC:+$SRC/config/netproxy.conf}"
+  [ -n "$file" ] && [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*([A-Z0-9_]+)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    if [[ $val =~ ^\"([^\"]*)\" ]] || [[ $val =~ ^\'([^\']*)\' ]]; then
+      val=${BASH_REMATCH[1]}
+    else
+      val=${val%%#*}
+      val=${val%"${val##*[![:space:]]}"}
+    fi
+    case $key in
+      UPSTREAM_TYPE|UPSTREAM_HOST|UPSTREAM_PORT|UPSTREAM_UDP|PUBLIC_DNS|LAN_DNS|\
+      LAN_DOMAINS|EXCLUDE_CIDRS|BLOCK_IPV6|LOG_LEVEL|VERIFY_URLS)
+        printf -v "$key" '%s' "$val" ;;
+      *) warn "unknown setting ignored: $key" ;;
+    esac
+  done <"$file"
+}
+
+is_ipv4() {
+  local IFS=. o
+  [[ $1 =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  for o in $1; do [ "$((10#$o))" -le 255 ] || return 1; done
+}
+
+networking_mode() {
+  if command -v wslinfo >/dev/null 2>&1; then wslinfo --networking-mode 2>/dev/null || echo unknown
+  else echo unknown; fi
+}
+
+upstream_host() {
+  if [ "$UPSTREAM_HOST" != auto ]; then echo "$UPSTREAM_HOST"; return; fi
+  if [ "$(networking_mode)" = mirrored ]; then echo 127.0.0.1; return; fi
+  ip -4 route show default 2>/dev/null | awk '$1=="default"{for(i=1;i<NF;i++) if($i=="via"){print $(i+1); exit}}'
+}
+
+lan_dns() {
+  case $LAN_DNS in
+    none) return 0 ;;
+    auto) ;;
+    *) echo "$LAN_DNS"; return 0 ;;
+  esac
+  local f ns
+  for f in "$WNP_RESOLV" "$WNP_STATE/resolv.orig" "$WNP_WSL_RESOLV"; do
+    [ -r "$f" ] || continue
+    ns=$(awk '$1=="nameserver"{print $2; exit}' "$f")
+    if is_ipv4 "$ns" && [ "$ns" != "$WNP_DNS_ADDR" ] && [[ $ns != 127.* ]]; then
+      echo "$ns"; return 0
+    fi
+  done
+  return 0
+}
+
+validate_conf() {
+  [[ $UPSTREAM_TYPE =~ ^(socks5|http)$ ]] || die "UPSTREAM_TYPE must be socks5 or http"
+  [[ $UPSTREAM_PORT =~ ^[0-9]{1,5}$ ]] && [ "$UPSTREAM_PORT" -ge 1 ] && [ "$UPSTREAM_PORT" -le 65535 ] ||
+    die "invalid UPSTREAM_PORT: $UPSTREAM_PORT"
+  [[ $UPSTREAM_UDP =~ ^(true|false)$ ]] || die "UPSTREAM_UDP must be true or false"
+  [[ $BLOCK_IPV6 =~ ^(true|false)$ ]] || die "BLOCK_IPV6 must be true or false"
+  [[ $LOG_LEVEL =~ ^(silent|error|warning|info|debug)$ ]] || die "invalid LOG_LEVEL: $LOG_LEVEL"
+  local v
+  set -f
+  for v in $PUBLIC_DNS; do
+    [[ $v =~ ^(tcp|udp|tls|https)://[A-Za-z0-9./:_-]+$ ]] || die "invalid PUBLIC_DNS entry: $v"
+  done
+  for v in $LAN_DOMAINS; do
+    [[ $v =~ ^[A-Za-z0-9+*._-]+$ ]] || die "invalid LAN_DOMAINS entry: $v"
+  done
+  for v in $EXCLUDE_CIDRS; do
+    [[ $v =~ ^[0-9.]+/[0-9]{1,2}$ ]] || die "invalid EXCLUDE_CIDRS entry: $v"
+  done
+  set +f
+  [ "$LAN_DNS" = auto ] || [ "$LAN_DNS" = none ] || is_ipv4 "$LAN_DNS" || die "invalid LAN_DNS: $LAN_DNS"
+}
+
+# ------------------------------------------------------------------ render ---
+
+# Prints one mihomo rule per line from rules.list.
+user_rules() {
+  local file=$RULES line type value action extra n=0
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line=${line%$'\r'} line=${line%%#*}
+    line=${line//[[:space:]]/}
+    [ -n "$line" ] || continue
+    IFS=, read -r type value action extra <<<"$line"
+    [[ $type =~ ^(DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD|IP-CIDR|DST-PORT|PROCESS-NAME)$ ]] ||
+      die "rules.list line $n: unsupported type '$type'"
+    [[ $value =~ ^[A-Za-z0-9+*._:/-]+$ ]] || die "rules.list line $n: invalid value '$value'"
+    [[ $action =~ ^(PROXY|DIRECT|REJECT)$ ]] || die "rules.list line $n: action must be PROXY, DIRECT or REJECT"
+    [ -z "$extra" ] || die "rules.list line $n: too many fields"
+    [ "$action" = PROXY ] && action=upstream
+    if [ "$type" = IP-CIDR ]; then action="$action,no-resolve"; fi
+    echo "$type,$value,$action"
+  done <"$file"
+}
+
+render() {
+  load_conf
+  validate_conf
+  local host lan rules v process_mode=off
+  host=$(upstream_host)
+  is_ipv4 "$host" || die "UPSTREAM_HOST must resolve to an IPv4 address, got '${host:-nothing}'"
+  lan=$(lan_dns)
+  rules=$(user_rules)
+  grep -q '^PROCESS-NAME,' <<<"$rules" && process_mode=always
+
+  cat <<EOF
+# Generated by wsl-netproxy $WNP_VERSION. Edit netproxy.conf / rules.list, then: wsl-netproxy apply
+mode: rule
+log-level: $LOG_LEVEL
+ipv6: false
+find-process-mode: $process_mode
+routing-mark: $WNP_MARK
+
+tun:
+  enable: true
+  device: $WNP_TUN
+  stack: mixed
+  auto-route: true
+  auto-detect-interface: false
+  strict-route: false
+  dns-hijack:
+    - any:53
+    - tcp://any:53
+  route-exclude-address:
+EOF
+  set -f
+  for v in $PRIVATE_CIDRS $EXCLUDE_CIDRS; do echo "    - $v"; done
+  cat <<EOF
+
+dns:
+  enable: true
+  ipv6: false
+  enhanced-mode: fake-ip
+  fake-ip-range: $WNP_FAKE_RANGE
+EOF
+  if [ -n "$LAN_DOMAINS" ]; then
+    echo "  fake-ip-filter:"
+    for v in $LAN_DOMAINS; do echo "    - \"$v\""; done
+  fi
+  echo "  nameserver:"
+  for v in $PUBLIC_DNS; do echo "    - \"$v#upstream\""; done
+  if [ -n "$lan" ]; then
+    # DIRECT destinations are resolved locally, not through the proxy
+    printf '  direct-nameserver:\n    - %s\n' "$lan"
+    if [ -n "$LAN_DOMAINS" ]; then
+      echo "  nameserver-policy:"
+      for v in $LAN_DOMAINS; do echo "    \"$v\": $lan"; done
+    fi
+  fi
+  set +f
+
+  cat <<EOF
+
+profile:
+  store-fake-ip: true
+
+proxies:
+EOF
+  if [ "$UPSTREAM_TYPE" = socks5 ]; then
+    echo "  - { name: upstream, type: socks5, server: $host, port: $UPSTREAM_PORT, udp: $UPSTREAM_UDP }"
+  else
+    echo "  - { name: upstream, type: http, server: $host, port: $UPSTREAM_PORT }"
+  fi
+  echo
+  echo "rules:"
+  if [ -n "$rules" ]; then
+    while IFS= read -r v; do echo "  - $v"; done <<<"$rules"
+  fi
+  echo "  - MATCH,upstream"
+}
+
+# ------------------------------------------------------------------ checks ---
+
+# SOCKS5: expect a version-5 greeting reply. HTTP: just a TCP connect.
+upstream_ok() {
+  local host=$1 port=$2 type=$3
+  if [ "$type" = socks5 ]; then
+    # shellcheck disable=SC2016
+    [ "$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"; printf "\x05\x01\x00" >&3; head -c 2 <&3 | od -An -tx1' _ "$host" "$port" 2>/dev/null | tr -d ' \n')" = 0500 ]
+  else
+    # shellcheck disable=SC2016
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "$port" 2>/dev/null
+  fi
+}
+
+# A firewall that drops output by default blocks the TUN as well.
+lockdown_present() {
+  command -v nft >/dev/null 2>&1 &&
+    nft list ruleset 2>/dev/null | grep -E 'hook output .*policy drop' >/dev/null
+}
+
+# Another TUN already using the fake-ip range (a second mihomo, or a mirrored Windows TUN).
+foreign_tun() {
+  ip -4 -o addr show 2>/dev/null |
+    awk -v me="$WNP_TUN" '$2 != me && $4 ~ /^198\.1[89]\./ {print $2}' | head -n1
+}
+
+verify_traffic() {
+  local url code
+  set -f
+  for url in $VERIFY_URLS; do
+    code=$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
+      curl -sS -o /dev/null -m 15 -w '%{http_code}' "$url" 2>/dev/null) || code=000
+    printf '  %s -> %s\n' "$url" "$code"
+    if [[ $code =~ ^[23] ]]; then set +f; return 0; fi
+  done
+  set +f
+  return 1
+}
+
+wait_active() {
+  for _ in $(seq 1 20); do
+    systemctl is-active --quiet "$WNP_SERVICE" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# ----------------------------------------------------------------- install ---
+
+fetch_mihomo() {
+  local local_bin=$1 arch sum name tmp
+  if [ -n "$local_bin" ]; then
+    [ -f "$local_bin" ] || die "no such file: $local_bin"
+    install -m 755 "$local_bin" "$MIHOMO"
+    return
+  fi
+  if [ -x "$MIHOMO" ] && "$MIHOMO" -v 2>/dev/null | grep -qF " $MIHOMO_VERSION "; then return; fi
+  case $(uname -m) in
+    x86_64)  arch=amd64-compatible sum=$MIHOMO_SHA256_amd64 ;;
+    aarch64) arch=arm64 sum=$MIHOMO_SHA256_arm64 ;;
+    *) die "unsupported architecture $(uname -m); pass --mihomo-bin" ;;
+  esac
+  name="mihomo-linux-$arch-$MIHOMO_VERSION.gz"
+  tmp=$(mktemp -d)
+  echo "downloading $name"
+  curl -fSL --retry 2 -m 300 -o "$tmp/$name" \
+    "https://github.com/MetaCubeX/mihomo/releases/download/$MIHOMO_VERSION/$name" ||
+    { rm -rf "$tmp"; die "download failed"; }
+  echo "$sum  $tmp/$name" | sha256sum -c - >/dev/null || { rm -rf "$tmp"; die "checksum mismatch"; }
+  gzip -dc "$tmp/$name" >"$tmp/mihomo"
+  install -m 755 "$tmp/mihomo" "$MIHOMO"
+  rm -rf "$tmp"
+}
+
+set_conf_value() {
+  local key=$1 value=$2
+  if grep -qE "^[[:space:]]*$key=" "$CONF"; then
+    sed -i -E "s|^[[:space:]]*$key=.*|$key=$value|" "$CONF"
+  else
+    echo "$key=$value" >>"$CONF"
+  fi
+}
+
+write_config() {
+  local out=$1
+  render >"$out"
+  "$MIHOMO" -t -d "$WNP_STATE" -f "$out" >"$out.log" 2>&1 ||
+    { cat "$out.log" >&2; rm -f "$out" "$out.log"; die "mihomo rejected the generated config"; }
+  rm -f "$out.log"
+}
+
+cmd_install() {
+  local upstream="" type="" local_bin="" start=1 force=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --upstream) upstream=${2:?}; shift 2 ;;
+      --type) type=${2:?}; shift 2 ;;
+      --mihomo-bin) local_bin=${2:?}; shift 2 ;;
+      --no-start) start=0; shift ;;
+      --force) force=1; shift ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  need_root
+  [ -n "$SRC" ] || die "run install from a checkout of the project"
+  [ -d /run/systemd/system ] || die "systemd is not running; add [boot] systemd=true to /etc/wsl.conf"
+  [ -c /dev/net/tun ] || die "/dev/net/tun is missing"
+  local c
+  for c in ip curl flock gzip sha256sum timeout; do
+    command -v "$c" >/dev/null || die "missing command: $c"
+  done
+  [ -z "$upstream" ] || [[ $upstream =~ ^([^:]+):([0-9]+)$ ]] || die "--upstream wants HOST:PORT"
+  grep -qi microsoft /proc/sys/kernel/osrelease || warn "this does not look like WSL"
+
+  # Preflight before touching anything.
+  CONF_PREVIEW=$CONF; [ -f "$CONF" ] || CONF_PREVIEW="$SRC/config/netproxy.conf"
+  CONF=$CONF_PREVIEW load_conf
+  CONF="$WNP_ETC/netproxy.conf"
+  if [ -n "$upstream" ]; then UPSTREAM_HOST=${upstream%:*} UPSTREAM_PORT=${upstream##*:}; fi
+  [ -z "$type" ] || UPSTREAM_TYPE=$type
+  validate_conf
+  local host problems=0 other
+  host=$(upstream_host)
+  if ! upstream_ok "$host" "$UPSTREAM_PORT" "$UPSTREAM_TYPE"; then
+    warn "no $UPSTREAM_TYPE proxy answers at $host:$UPSTREAM_PORT (start it, or use --upstream)"
+    problems=1
+  fi
+  if lockdown_present; then
+    warn "an nftables output chain has 'policy drop'; it would block the TUN"
+    problems=1
+  fi
+  other=$(foreign_tun)
+  if [ -n "$other" ]; then
+    warn "interface $other already uses 198.18.0.0/15 (another mihomo, or Windows TUN mode)"
+    problems=1
+  fi
+  if systemctl is-active --quiet mihomo.service; then
+    warn "mihomo.service is active; stop it first (systemctl disable --now mihomo)"
+    problems=1
+  fi
+  [ "$problems" -eq 0 ] || [ "$force" -eq 1 ] || die "preflight failed, nothing was changed (--force overrides)"
+
+  install -d -m 755 "$WNP_ETC" "$WNP_LIB" "$WNP_STATE"
+  install -m 644 "$SRC/lib/common.sh" "$WNP_LIB/common.sh"
+  install -m 755 "$SRC/lib/hook.sh" "$WNP_LIB/hook.sh"
+  install -m 755 "$SRC/bin/wsl-netproxy" "$WNP_BIN"
+  [ -f "$CONF" ] || install -m 644 "$SRC/config/netproxy.conf" "$CONF"
+  [ -f "$RULES" ] || install -m 644 "$SRC/config/rules.list" "$RULES"
+  if [ -n "$upstream" ]; then
+    set_conf_value UPSTREAM_HOST "${upstream%:*}"
+    set_conf_value UPSTREAM_PORT "${upstream##*:}"
+  fi
+  [ -z "$type" ] || set_conf_value UPSTREAM_TYPE "$type"
+  fetch_mihomo "$local_bin"
+  write_config "$CONFIG.new"
+  mv -f "$CONFIG.new" "$CONFIG"
+  local u
+  for u in "$SRC"/systemd/*; do install -m 644 "$u" "$WNP_UNIT_DIR/"; done
+  systemctl daemon-reload
+
+  if [ "$start" -eq 0 ]; then
+    echo "installed; start with: wsl-netproxy enable"
+    return
+  fi
+  systemctl enable "$WNP_SERVICE"
+  systemctl restart "$WNP_SERVICE" || true
+  load_conf
+  if wait_active && verify_traffic; then
+    echo "installed and verified"
+  else
+    journalctl -u "$WNP_SERVICE" -n 20 --no-pager >&2 || true
+    systemctl disable --now "$WNP_SERVICE" || true
+    die "verification failed; the service was stopped and disabled, direct networking is restored"
+  fi
+}
+
+cmd_uninstall() {
+  local purge=0
+  [ "${1:-}" = --purge ] && purge=1
+  need_root
+  systemctl disable --now "$WNP_SERVICE" 2>/dev/null || true
+  systemctl stop wsl-netproxy-dns.path 2>/dev/null || true
+  # in case the unit never ran its own cleanup
+  [ -x "$WNP_LIB/hook.sh" ] && "$WNP_LIB/hook.sh" off || true
+  rm -f "$WNP_UNIT_DIR/$WNP_SERVICE" "$WNP_UNIT_DIR/wsl-netproxy-dns.path" \
+        "$WNP_UNIT_DIR/wsl-netproxy-dns.service" "$WNP_BIN"
+  rm -rf "$WNP_LIB"
+  systemctl daemon-reload
+  if [ "$purge" -eq 1 ]; then
+    rm -rf "$WNP_ETC" "$WNP_STATE"
+    echo "uninstalled and purged"
+  else
+    echo "uninstalled; settings kept in $WNP_ETC (use --purge to remove)"
+  fi
+}
+
+# -------------------------------------------------------------- operations ---
+
+cmd_apply() {
+  need_root
+  [ -f "$CONFIG" ] || die "not installed"
+  write_config "$CONFIG.new"
+  cp -p "$CONFIG" "$CONFIG.prev"
+  mv -f "$CONFIG.new" "$CONFIG"
+  if ! systemctl is-active --quiet "$WNP_SERVICE"; then
+    echo "config written; the service is not running"
+    return
+  fi
+  systemctl restart "$WNP_SERVICE" || true
+  load_conf
+  if wait_active && verify_traffic; then
+    echo "applied"
+  else
+    mv -f "$CONFIG.prev" "$CONFIG"
+    systemctl restart "$WNP_SERVICE" || true
+    die "verification failed; the previous config was restored (netproxy.conf / rules.list are unchanged)"
+  fi
+}
+
+cmd_status() {
+  load_conf
+  local host; host=$(upstream_host)
+  echo "service : $(systemctl is-active "$WNP_SERVICE" 2>/dev/null || true) / $(systemctl is-enabled "$WNP_SERVICE" 2>/dev/null || true)"
+  echo "watcher : $(systemctl is-active wsl-netproxy-dns.path 2>/dev/null || true)"
+  echo "mode    : $(networking_mode)"
+  if upstream_ok "$host" "$UPSTREAM_PORT" "$UPSTREAM_TYPE"; then
+    echo "upstream: $UPSTREAM_TYPE $host:$UPSTREAM_PORT reachable"
+  else
+    echo "upstream: $UPSTREAM_TYPE $host:$UPSTREAM_PORT NOT reachable"
+  fi
+  if resolv_is_ours; then echo "dns     : captured ($WNP_DNS_ADDR)"; else echo "dns     : system default"; fi
+  echo "tun     : $(ip -4 -o addr show "$WNP_TUN" 2>/dev/null | awk '{print $4}' || true)"
+}
+
+cmd_doctor() {
+  load_conf
+  local fail=0 host other
+  ok()  { printf '  ok    %s\n' "$*"; }
+  bad() { printf '  FAIL  %s\n' "$*"; fail=1; }
+  note() { printf '  note  %s\n' "$*"; }
+  host=$(upstream_host)
+
+  [ -c /dev/net/tun ] && ok "/dev/net/tun present" || bad "/dev/net/tun missing"
+  [ -d /run/systemd/system ] && ok "systemd running" || bad "systemd not running (/etc/wsl.conf)"
+  upstream_ok "$host" "$UPSTREAM_PORT" "$UPSTREAM_TYPE" &&
+    ok "upstream $host:$UPSTREAM_PORT answers" || bad "upstream $host:$UPSTREAM_PORT does not answer"
+  lockdown_present && bad "nftables drops output by default (nft list ruleset)" || ok "no default-drop output firewall"
+  other=$(foreign_tun)
+  [ -z "$other" ] && ok "no conflicting TUN" || bad "interface $other also uses 198.18.0.0/15"
+  if systemctl is-active --quiet "$WNP_SERVICE"; then
+    ok "service active"
+    systemctl is-active --quiet wsl-netproxy-dns.path && ok "DNS watcher active" || bad "DNS watcher not active"
+    resolv_is_ours && ok "DNS captured" || bad "resolv.conf was not taken over"
+    verify_traffic >/dev/null && ok "traffic without proxy variables works" || bad "traffic without proxy variables fails"
+  else
+    note "service not running; wsl-netproxy is not capturing any traffic"
+  fi
+  if [ -n "${http_proxy:-}${https_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}" ]; then
+    note "proxy variables are set: those programs bypass the TUN and rules.list"
+  fi
+  note "public ping is expected to fail through a SOCKS/HTTP upstream"
+  return "$fail"
+}
+
+cmd_env() {
+  load_conf
+  local url; url="http://$(upstream_host):$UPSTREAM_PORT"
+  [ "$UPSTREAM_TYPE" = http ] || echo "# assumes the upstream port also speaks HTTP (a Clash 'mixed' port does)"
+  local k
+  for k in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do echo "export $k=\"$url\""; done
+  for k in no_proxy NO_PROXY; do echo "export $k=\"localhost,127.0.0.1,::1\""; done
+}
+
+main() {
+  local cmd=${1:-help}
+  [ $# -gt 0 ] && shift
+  case $cmd in
+    install)   cmd_install "$@" ;;
+    uninstall) cmd_uninstall "$@" ;;
+    start|stop|restart) need_root; systemctl "$cmd" "$WNP_SERVICE" ;;
+    enable|disable) need_root; systemctl "$cmd" --now "$WNP_SERVICE" ;;
+    apply)     cmd_apply ;;
+    status)    cmd_status ;;
+    doctor)    cmd_doctor ;;
+    test)      load_conf; verify_traffic ;;
+    logs)      journalctl -u "$WNP_SERVICE" -n 100 --no-pager "$@" ;;
+    env)       cmd_env ;;
+    render)    render ;;
+    version)   echo "$WNP_VERSION (mihomo $MIHOMO_VERSION)" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

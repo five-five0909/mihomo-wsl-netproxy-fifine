@@ -1,0 +1,10 @@
+# Per-request control for captured traffic, first match wins.
+# Format: TYPE,VALUE,ACTION
+#   TYPE   : DOMAIN | DOMAIN-SUFFIX | DOMAIN-KEYWORD | IP-CIDR | DST-PORT | PROCESS-NAME
+#   ACTION : PROXY (upstream) | DIRECT (bypass the proxy) | REJECT (block)
+# Anything not matched here goes to PROXY.
+# Programs that use http_proxy/https_proxy talk to the upstream themselves and never see these rules.
+#
+# DOMAIN-SUFFIX,example.com,DIRECT
+# DOMAIN-KEYWORD,telemetry,REJECT
+# PROCESS-NAME,apt-get,DIRECT
