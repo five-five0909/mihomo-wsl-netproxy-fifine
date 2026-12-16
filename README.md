@@ -26,6 +26,7 @@ Environment variables win: programs configured with a proxy keep talking to it d
 `run -- git …` requires Git 2.31+. Migration supports `http.proxy`, URL-scoped `http.<URL>.proxy` and `remote.<name>.proxy`, not included files or `config.worktree`. Only one migration may be outstanding per user.
 
 On pushes to `main` and PR updates, CI checks staged systemd units, GitHub HTTPS clone/fetch and linked worktree creation, loopback SSH with disposable keys, and npm/pip proxy conflicts. Container tests do not verify a real WSL restart.
+The DNS watcher and health timer are started with the main service and stop with it. They do not order themselves after it, avoiding a systemd shutdown ordering cycle; the DNS guard checks that the service is active.
 
 ## Install
 

@@ -19,6 +19,8 @@ jobs:
           mkdir -p "$root"/{etc/systemd/system,usr/local/{bin,lib/wsl-netproxy},usr/lib/systemd/system}
           cp -R /usr/lib/systemd/system/. "$root/usr/lib/systemd/system/"
           cp systemd/* "$root/etc/systemd/system/"
+          mkdir -p "$root/etc/systemd/system/multi-user.target.wants"
+          ln -s ../wsl-netproxy.service "$root/etc/systemd/system/multi-user.target.wants/wsl-netproxy.service"
           cp bin/wsl-netproxy "$root/usr/local/bin/"
           cp lib/hook.sh "$root/usr/local/lib/wsl-netproxy/"
       - name: Fetch pinned mihomo and verify systemd units
@@ -30,7 +32,7 @@ jobs:
           gzip -dc mihomo.gz > "$RUNNER_TEMP/mihomo" && chmod +x "$RUNNER_TEMP/mihomo"
           root="$RUNNER_TEMP/unit-root"
           cp "$RUNNER_TEMP/mihomo" "$root/usr/local/lib/wsl-netproxy/"
-          systemd-analyze verify --root="$root" --man=no "$root"/etc/systemd/system/wsl-netproxy*
+          systemd-analyze verify --root="$root" --man=no "$root"/etc/systemd/system/wsl-netproxy* shutdown.target
           rm mihomo.gz
       - name: Test
         run: tests/e2e-docker.sh "$RUNNER_TEMP/mihomo"
