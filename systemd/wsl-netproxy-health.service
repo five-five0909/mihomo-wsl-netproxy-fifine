@@ -1,0 +1,9 @@
+[Unit]
+Description=Check WSL tunnel and Windows upstream health
+After=wsl-netproxy.service
+PartOf=wsl-netproxy.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wsl-netproxy health
+TimeoutStartSec=25s

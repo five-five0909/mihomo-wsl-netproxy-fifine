@@ -30,6 +30,7 @@ docker run --rm --device /dev/net/tun -v "$PWD:/src:ro" -v "$mihomo:/mihomo:ro" 
 sleep 1
 docker logs "$up" >"$tmp/up.log" 2>&1
 grep -q -- '--> example.com:80' "$tmp/up.log" || { echo "FAIL proxied request did not reach the upstream"; exit 1; }
+grep -q -- '--> github.com:443' "$tmp/up.log" || { echo 'FAIL Git HTTPS missed the upstream'; exit 1; }
 grep -q -- '--> www.iana.org:80' "$tmp/up.log" && { echo "FAIL DIRECT request went through the upstream"; exit 1; }
 echo "ok   upstream saw the proxied request and not the DIRECT one"
 echo "all e2e tests passed"

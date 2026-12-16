@@ -8,6 +8,7 @@ cat >"$WNP_ETC/netproxy.conf" <<C
 UPSTREAM_HOST=$UPIP
 UPSTREAM_PORT=7897
 LOG_LEVEL=info
+VERIFY_URLS="http://example.com"
 C
 printf 'PROCESS-NAME,wnpblocked,REJECT\nDOMAIN,www.iana.org,DIRECT\nDOMAIN,example.org,REJECT\n' >"$WNP_ETC/rules.list"
 cp "$(command -v curl)" /tmp/wnpblocked
@@ -26,6 +27,14 @@ getent ahostsv4 example.com | grep -q '^198\.18\.' || fail "DNS not answered wit
 echo "ok   DNS captured"
 [[ $(code http://example.com) =~ ^[23] ]] || fail "proxied request"
 echo "ok   request through upstream"
+# Only the service-manager response is simulated. Route, DNS, proxy handshake and requests are real.
+mkdir -p /tmp/service-bin
+printf '#!/bin/sh\n[ "$1" = is-active ]\n' >/tmp/service-bin/systemctl
+chmod +x /tmp/service-bin/systemctl
+PATH="/tmp/service-bin:$PATH" http_proxy=http://127.0.0.1:1 /src/bin/wsl-netproxy run -- \
+  curl -q -fsS --max-time 10 -o /dev/null http://example.com || fail 'one-shot TUN request'
+echo 'ok   one-shot request despite inherited dead proxy'
+PATH="/tmp/service-bin:$PATH" bash /src/tests/git-network.sh
 [[ $(code http://www.iana.org) =~ ^[23] ]] || fail "DIRECT rule (loop?)"
 echo "ok   DIRECT rule without loop"
 [ "$(code http://example.org)" = 000 ] || fail "REJECT rule did not block"

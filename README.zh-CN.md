@@ -20,8 +20,12 @@
 
 - WSL2，已启用 systemd（`/etc/wsl.conf` 里 `[boot] systemd=true`）
 - x86_64 或 arm64
-- `ip`、`curl`、`flock`、`gzip`、`sha256sum`
+- Python 3.9+（标准库）、`ip`、`curl`、`flock`、`gzip`、`sha256sum`、`timeout`；Git 专项检查需要 Git
 - Windows 上有一个正在运行的代理
+
+`run -- git …` 需要 Git 2.31+。Git 代理迁移支持 `http.proxy`、按 URL 的 `http.<URL>.proxy` 和 `remote.<name>.proxy`。不改 include 文件或 `config.worktree`；同一用户只保留一笔待恢复的迁移。
+
+推送到 `main` 或创建、更新 PR 时，GitHub Actions 在临时目录校验 systemd 单元，在隔离容器内验证 GitHub HTTPS 克隆、拉取、创建 worktree、回环 SSH 传输和 npm/pip 代理冲突。SSH 使用临时密钥，不访问个人仓库。该流程不验证真实 WSL 重启。
 
 ## 安装
 
@@ -36,7 +40,7 @@ sudo ./install.sh --upstream auto:7890     # 指定端口
 
 1. 先做检查，任何一项不过就停下，不改动系统：上游是否可用、有没有“默认丢弃出站”的防火墙、有没有另一个 TUN 占用 `198.18.0.0/15`、`mihomo.service` 是否在运行。
 2. 从 MetaCubeX 官方发布页下载固定版本的 mihomo，核对 SHA-256。
-3. 启动服务并实测访问；实测失败会自动停掉并取消自启。
+3. 默认启用 systemd 自启并立即启动、实测访问；实测失败会停掉并取消自启。自启指**启动这个 WSL 发行版**，不会创建 Windows 计划任务。
 
 下载 mihomo 时会使用当前 shell 的代理变量。`sudo` 默认会清掉它们，需要时用 `sudo -E ./install.sh`。
 
@@ -45,14 +49,36 @@ sudo ./install.sh --upstream auto:7890     # 指定端口
 | 命令 | 作用 |
 |---|---|
 | `wsl-netproxy status` | 服务、上游、DNS 状态 |
-| `wsl-netproxy doctor` | 排查常见问题 |
+| `wsl-netproxy doctor` | 检查网络、应用代理、可见的 T3 Code 和 dockerd；服务未运行返回非零 |
+| `wsl-netproxy proxy inspect` | 在目标仓库以实际用户离线查看配置，不发起 Git 网络请求 |
+| `wsl-netproxy doctor --pid PID` / `--container NAME` | 指定进程或本地 Docker 容器；离线检查也可给 `proxy inspect` 加同一参数 |
+| `wsl-netproxy run -- git ls-remote origin HEAD` | 通过 TUN 就绪检查后只对本次命令清理代理环境；这里的 Git 示例会访问远程 |
 | `wsl-netproxy test` | 不带代理变量访问测试网址 |
 | `sudo wsl-netproxy stop` / `start` | 临时停止或启动 |
 | `sudo wsl-netproxy disable` / `enable` | 关闭或开启开机自启（立即生效） |
 | `sudo wsl-netproxy apply` | 修改配置后应用；失败自动回滚 |
-| `wsl-netproxy logs -f` | 查看日志 |
+| `wsl-netproxy logs -b -n 100` / `logs -f` | 汇总 mihomo、DNS 和健康检查日志；可加 `--since '10 min ago'`、`--errors`（journal 警告及以上） |
 | `wsl-netproxy env` | 输出代理环境变量，可 `eval "$(wsl-netproxy env)"` |
 | `sudo wsl-netproxy uninstall [--purge]` | 卸载；`--purge` 同时删除配置 |
+
+### 将已有代理迁到 TUN
+
+在目标仓库以实际用户运行，**不要用 sudo 迁移其他用户的配置**。先看 `doctor`，再试 `run`。`run` 不修改父进程或文件；只有直接调用 Git 时才针对 Git 配置做临时处理。子进程自己的配置、SSH 跳板和容器网络仍需核对。
+
+```bash
+wsl-netproxy proxy migrate --dry-run    # 预览，不写入
+wsl-netproxy proxy migrate              # 确认后执行；两步均可加 --local 同时处理当前仓库
+wsl-netproxy proxy restore              # 即使服务停了也能恢复；卸载前按需执行
+```
+
+迁移只处理支持的用户 Git 代理与简单 shell 代理导出，保留 `NO_PROXY`。Git 的空代理值用于禁用显式代理。`--local` 会影响共享该仓库配置的工作树。备份含敏感信息，位于 `${XDG_STATE_HOME:-$HOME/.local/state}/wsl-netproxy/`，不要分享。恢复遇到文件冲突会停止。重新打开终端、按需重启原应用后再检查；已有进程和 WSL 自动注入的变量不会随文件修改消失。
+
+### 启动、恢复和日志
+
+- 安装时 Windows 代理尚未启动，可显式用 `sudo ./install.sh --wait-upstream --mihomo-bin /path/to/mihomo`。此时仍需有效的上游地址；等待期间已接管的公网请求可能失败。默认安装仍要求上游可用。
+- 服务运行时，systemd 定时器每约 30 秒检查一次。上游恢复后新连接可重新使用它；自动网关变化时只替换已应用配置的地址，校验通过再重启，不会提前应用正在编辑的规则。停止服务也停止定时器。
+- `status` 区分 `STOPPED`、`WAITING_UPSTREAM`、`DEGRADED` 和 `TUN_UP`。最后一项只确认公网样本路由、DNS 文件和上游握手（HTTP 检查向 `www.gstatic.com:443` 发 CONNECT），不保证所有目标可达。`run` 和正式迁移还要求无显式代理的测试访问成功。不是防泄漏开关。
+- 日志由 journald 管理，健康状态只在变化时输出。命令显示时遮盖 URL 和常见凭据字段，原始日志仍可能含目标地址等敏感信息。应用静态配置仅为线索，`--pid` 只看初始环境，`--container` 只查本地 Unix 套接字，不代表已验证真实流量。
 
 ## 配置
 
@@ -89,9 +115,9 @@ PROCESS-NAME,apt-get,DIRECT
 
 ## 改动了系统的哪些地方
 
-- 文件：`/usr/local/bin/wsl-netproxy`、`/usr/local/lib/wsl-netproxy/`、`/etc/wsl-netproxy/`、`/var/lib/wsl-netproxy/`、三个 systemd 单元。
+- 文件：`/usr/local/bin/wsl-netproxy`、`/usr/local/lib/wsl-netproxy/`、`/etc/wsl-netproxy/`、`/var/lib/wsl-netproxy/`、五个 systemd 单元。
 - 运行时：TUN 网卡 `wnp0`、路由规则（含优先级 8999 的 fwmark 规则）、`/etc/resolv.conf` 指向 `198.18.0.2`、公网 IPv6 不可达路由。停止服务后全部还原。
-- 不修改代理环境变量，不改 `/etc/wsl.conf`，不开监听端口给局域网，不启用 mihomo 控制接口。
+- 安装不修改代理环境变量或 `/etc/wsl.conf`；只有显式迁移才改用户文件。不开监听端口给局域网，不启用 mihomo 控制接口。
 
 ## 限制
 

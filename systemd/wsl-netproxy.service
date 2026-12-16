@@ -2,7 +2,7 @@
 Description=WSL transparent proxy (mihomo TUN to an upstream proxy)
 Documentation=https://github.com/five-five0909/mihomo-wsl-netproxy-fifine
 After=network.target network-online.target
-Wants=network-online.target wsl-netproxy-dns.path
+Wants=network-online.target wsl-netproxy-dns.path wsl-netproxy-health.timer
 
 [Service]
 Type=simple
