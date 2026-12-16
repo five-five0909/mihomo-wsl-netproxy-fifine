@@ -26,6 +26,7 @@
 `run -- git …` 需要 Git 2.31+。Git 代理迁移支持 `http.proxy`、按 URL 的 `http.<URL>.proxy` 和 `remote.<name>.proxy`。不改 include 文件或 `config.worktree`；同一用户只保留一笔待恢复的迁移。
 
 推送到 `main` 或创建、更新 PR 时，GitHub Actions 在临时目录校验 systemd 单元，在隔离容器内验证 GitHub HTTPS 克隆、拉取、创建 worktree、回环 SSH 传输和 npm/pip 代理冲突。SSH 使用临时密钥，不访问个人仓库。该流程不验证真实 WSL 重启。
+DNS 监听器和健康定时器由主服务启动，并跟随主服务停止；它们不等待主服务启动，以避免 systemd 在关闭系统时形成排序环。DNS 守护只在主服务活动时处理变更。
 
 ## 安装
 
