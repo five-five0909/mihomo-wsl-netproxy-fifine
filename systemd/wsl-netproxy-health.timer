@@ -1,0 +1,9 @@
+[Unit]
+Description=Recheck the Windows proxy while the WSL tunnel is active
+PartOf=wsl-netproxy.service
+After=wsl-netproxy.service
+
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=30s
+AccuracySec=3s

@@ -63,4 +63,7 @@ rm "$WNP_RESOLV"; echo 'nameserver 9.9.9.9' >"$WNP_RESOLV"
 hook off; grep -q 9.9.9.9 "$WNP_RESOLV" || fail "off clobbered a file it does not own"
 hook on; hook off; grep -q 9.9.9.9 "$WNP_RESOLV" || fail "off did not restore a regular file"
 pass "DNS take-over and restore"
+python3 -I tests/inspect_proxy.py
+python3 -I tests/proxy.py
+bash tests/cli.sh
 echo "all unit tests passed"

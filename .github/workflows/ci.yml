@@ -8,15 +8,29 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch the pinned mihomo
+        with:
+          persist-credentials: false
+      - name: Stage systemd units in an isolated root
+        run: |
+          root="$RUNNER_TEMP/unit-root"
+          mkdir -p "$root"/{etc/systemd/system,usr/local/{bin,lib/wsl-netproxy},usr/lib/systemd/system}
+          cp -R /usr/lib/systemd/system/. "$root/usr/lib/systemd/system/"
+          cp systemd/* "$root/etc/systemd/system/"
+          cp bin/wsl-netproxy "$root/usr/local/bin/"
+          cp lib/hook.sh "$root/usr/local/lib/wsl-netproxy/"
+      - name: Fetch pinned mihomo and verify systemd units
         run: |
           v=$(sed -n 's/^MIHOMO_VERSION=//p' bin/wsl-netproxy)
           sum=$(sed -n 's/^MIHOMO_SHA256_amd64=//p' bin/wsl-netproxy)
           curl -fsSL -o mihomo.gz "https://github.com/MetaCubeX/mihomo/releases/download/$v/mihomo-linux-amd64-compatible-$v.gz"
           echo "$sum  mihomo.gz" | sha256sum -c -
           gzip -dc mihomo.gz > "$RUNNER_TEMP/mihomo" && chmod +x "$RUNNER_TEMP/mihomo"
+          root="$RUNNER_TEMP/unit-root"
+          cp "$RUNNER_TEMP/mihomo" "$root/usr/local/lib/wsl-netproxy/"
+          systemd-analyze verify --root="$root" --man=no "$root"/etc/systemd/system/wsl-netproxy*
           rm mihomo.gz
       - name: Test
         run: tests/e2e-docker.sh "$RUNNER_TEMP/mihomo"
