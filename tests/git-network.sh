@@ -20,12 +20,14 @@ test "$(git -C repo config remote.origin.proxy)" = "$HTTPS_PROXY"
 echo 'ok   HTTPS clone, fetch and linked worktree with conflicting proxy settings'
 
 # Use a loopback-only server and pinned, ephemeral keys to exercise SSH transport.
-mkdir -p /run/sshd
+# StrictModes checks every ancestor of authorized_keys; /tmp is world writable.
+mkdir -p -m 700 /run/sshd /root/.ssh
 ssh-keygen -q -t ed25519 -N '' -f host
 ssh-keygen -q -t ed25519 -N '' -f client
+install -m 600 client.pub /root/.ssh/wnp_authorized_keys
 printf '[127.0.0.1]:2222 %s\n' "$(cat host.pub)" >known_hosts
 /usr/sbin/sshd -f /dev/null -h "$HOME/host" -p 2222 -o ListenAddress=127.0.0.1 \
-  -o PidFile="$HOME/pid" -o AuthorizedKeysFile="$HOME/client.pub" -o UsePAM=yes \
+  -o PidFile="$HOME/pid" -o AuthorizedKeysFile=/root/.ssh/wnp_authorized_keys -o UsePAM=yes \
   -o AuthenticationMethods=publickey -o PermitRootLogin=prohibit-password
 trap 'kill "$(cat "$HOME/pid")"' EXIT
 export GIT_SSH_COMMAND="ssh -F /dev/null -i $HOME/client -o BatchMode=yes -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/known_hosts -o StrictHostKeyChecking=yes"
